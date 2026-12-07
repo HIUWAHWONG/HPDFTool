@@ -1,12 +1,25 @@
 # HPDFTool Pro - Professional Offline PDF Toolkit
 
-[![Download Standalone 7Z](https://shields.io)](HPDFTool%20Pro%20v1.0.0.7z)
-[![GitHub Release](https://shields.io)](https://github.com)
+[![Latest Release](https://img.shields.io/github/v/release/HIUWAHWONG/HPDFTool)](https://github.com/HIUWAHWONG/HPDFTool/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/HIUWAHWONG/HPDFTool/total)](https://github.com/HIUWAHWONG/HPDFTool/releases)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
+![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D6)
 
 
 **HPDFTool Pro** is a modern, full-featured, and completely offline desktop PDF utility built with Python and Tkinter. Designed for maximum productivity, it is entirely **ad-free** and processes all data strictly on your local machine to guarantee data privacy. 
 
 Its standout core feature is its **In-place Text Editor**, powered by PyMuPDF. Unlike standard PDF tools that only overlay text, HPDFTool Pro extracts exact character coordinates, font sizes, scales, colors, and background attributes, allowing you to click directly on the PDF layout and modify text while preserving images and vector graphics natively.
+
+---
+
+## ⬇️ Download
+
+Get the latest Windows build from the **[Releases page](https://github.com/HIUWAHWONG/HPDFTool/releases/latest)**:
+
+* **`.zip`** – opens natively in Windows; extract and run the `.exe`.
+* **`.7z`** – smaller download; needs [7-Zip](https://www.7-zip.org/) to extract.
+
+No installation or Python is needed. Windows SmartScreen may warn on first launch because the executable is not code-signed yet; choose **More info → Run anyway**.
 
 ---
 
@@ -61,7 +74,7 @@ The workspace uses a streamlined "Sidebar + Interactive Canvas" interface to bun
 
 ### 1. Clone the Repository
 ```bash
-git clone https://github.com
+git clone https://github.com/HIUWAHWONG/HPDFTool.git
 cd HPDFTool
 ```
 
@@ -100,6 +113,8 @@ The repository includes a highly optimized build automation script `build_exe.ba
 
 ## 📄 License & Copyright
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+Copyright (c) 2026 HIUWAHWONG
 
-Copyright (c) 2026 HIUWAHWONG. All rights reserved.
+This project is licensed under the **GNU Affero General Public License v3.0 or later** (AGPL-3.0-or-later) – see the [LICENSE](LICENSE) file for the full text.
+
+HPDFTool is built on [PyMuPDF](https://github.com/pymupdf/PyMuPDF), which is distributed under the GNU AGPL v3.0 (or a commercial license from Artifex). Because the application links to PyMuPDF, HPDFTool and any modified versions you distribute must also be released under the AGPL with their source code available.

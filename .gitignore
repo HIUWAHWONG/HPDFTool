@@ -3,3 +3,9 @@ build/
 dist/
 __pycache__/
 previous/
+
+# Release packages are published on GitHub Releases, not committed
+*.7z
+*.zip
+*.exe
+.Rhistory
