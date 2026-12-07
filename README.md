@@ -59,6 +59,12 @@ The workspace uses a streamlined "Sidebar + Interactive Canvas" interface to bun
    * **AES-256 Bit Encryption**: Secure open files instantly by generating strong User and Owner security pass-keys.
    * **One-Click Security Removal**: Input a valid password to strip existing restrictions and export a pure, unrestricted PDF file copy.
 
+8. **🖱️ Convenience**
+   * Drag PDF files onto the window (or onto `HPDFTool.exe`) to open them. Dropping several files sends them to the merger.
+   * Remembers the last folder you used.
+   * Long merges, splits, watermarks, and exports show progress in the status bar and keep the window responsive.
+   * Warns about unsaved edits before closing or opening another file.
+
 ---
 
 ## 🛠️ Technology Stack
@@ -81,8 +87,9 @@ cd HPDFTool
 ### 2. Install Project Dependencies
 Run the following pip command in your terminal to grab required underlying libraries:
 ```bash
-pip install pymupdf pillow
+pip install pymupdf pillow windnd
 ```
+`windnd` is optional; it enables dragging PDF files onto the window on Windows.
 
 ### 3. Launch the Application
 ```bash
@@ -93,6 +100,23 @@ python HPDFTool.py
 * `Ctrl + O` : Open file dialog to load a new PDF document.
 * `Ctrl + S` : Trigger incremental save-as export for pending text adjustments.
 * `Ctrl + Z` : Undo the last uncommitted text manipulation block instantly.
+
+---
+
+## 📝 Changelog
+
+### v1.0.1
+* All dialogs (messages, confirmations, password prompts) are now built into the app and always in English, regardless of the Windows display language.
+* Unsaved-changes prompt (Save / Don't save / Cancel) when closing the app or opening another PDF.
+* Encryption requires typing the password twice, so a typo can't lock you out.
+* Drag and drop PDFs onto the window or onto the `.exe`; multiple files go to the merger.
+* Remembers the last used folder between sessions.
+* Merge, split, watermark, and image export run step by step with a progress bar; the window no longer freezes.
+* Password-protected PDFs: the password prompt now retries on a wrong password.
+* Version number shown in the sidebar and window title.
+
+### v1.0.0
+* First public release.
 
 ---
 
