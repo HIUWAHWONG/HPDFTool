@@ -26,7 +26,7 @@ call .venv_build\Scripts\activate.bat
 
 echo ==== [3/4] Installing Required Dependencies ====
 python -m pip install --upgrade pip -q
-pip install pymupdf pillow pyinstaller -q
+pip install pymupdf pillow windnd pyinstaller -q
 if errorlevel 1 goto :err
 
 echo ==== [4/4] Building Executable (This may take 1-2 minutes) ====
