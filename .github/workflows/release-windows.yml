@@ -33,7 +33,7 @@ jobs:
         run: |
           python -m PyInstaller --noconfirm --clean --onefile --windowed `
             --name HPDFTool `
-            --distpath dist --workpath build --specpath build `
+            --distpath dist --workpath build --specpath . `
             --hidden-import fitz --hidden-import pymupdf `
             --hidden-import PIL._imagingtk --hidden-import PIL._tkinter_finder `
             --hidden-import tkinterdnd2 --collect-all tkinterdnd2 `
