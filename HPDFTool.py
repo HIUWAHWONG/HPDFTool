@@ -90,8 +90,8 @@ def ui_px(value):
 
 
 def ui_fonts():
-    return dict(body=(FONT, 10), caption=(FONT, 9), section=(FONT, 11, "bold"),
-                title=(FONT, 18, "bold"), nav=(FONT, 10), brand=(FONT, 13, "bold"))
+    return dict(body=(FONT, 11), caption=(FONT, 10), section=(FONT, 13, "bold"),
+                title=(FONT, 18, "bold"), nav=(FONT, 11), brand=(FONT, 14, "bold"))
 
 
 UI = ui_fonts()
@@ -1066,7 +1066,7 @@ class App:
         UI = ui_fonts()
         UI_SCALE = max(0.85, min(root.winfo_fpixels("1i") / 96.0, 3.0))
         for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont", "TkTooltipFont"):
-            tkfont.nametofont(name).configure(family=FONT, size=10)
+            tkfont.nametofont(name).configure(family=FONT, size=11)
         root.option_add("*Font", UI["body"])
         root.title(f"{APP_NAME} - PDF Toolkit")
         available_w = max(800, root.winfo_screenwidth() - ui_px(64))
@@ -1075,6 +1075,12 @@ class App:
         root.geometry(f"{width}x{height}")
         root.minsize(min(ui_px(1000), available_w), min(ui_px(640), available_h))
         root.configure(bg=C["bg"])
+        ico_path = resource_path("app.ico")
+        if os.path.exists(ico_path):
+            try:
+                root.iconbitmap(ico_path)  # Title bar and taskbar icon on Windows.
+            except tk.TclError:
+                pass
 
         # ---- Background worker: jobs run one at a time; results return through the Tk event pump ----
         self._ui_queue = queue.Queue()
@@ -1241,18 +1247,18 @@ class App:
         s.configure("TLabel", background=C["bg"], foreground=C["text"])
         s.configure("Card.TLabel", background=C["card"])
         s.configure("Sub.TLabel", background=C["card"], foreground=C["sub"], font=UI["caption"])
-        s.configure("TButton", padding=(ui_px(12), ui_px(7)), background="#FFFFFF", foreground=C["text"],
+        s.configure("TButton", padding=(ui_px(14), ui_px(9)), background="#FFFFFF", foreground=C["text"],
                     bordercolor=C["border"], lightcolor="#FFFFFF", darkcolor="#FFFFFF", relief="solid", borderwidth=1)
         s.map("TButton", background=[("active", "#F3F4F6"), ("disabled", "#F9FAFB")],
               foreground=[("disabled", "#9CA3AF")])
         s.configure("Accent.TButton", background=C["accent"], foreground="#FFFFFF",
                     bordercolor=C["accent"], lightcolor=C["accent"], darkcolor=C["accent"],
-                    font=(FONT, 10, "bold"))
+                    font=(FONT, 11, "bold"))
         s.map("Accent.TButton", background=[("active", C["accent_h"]), ("disabled", "#D1D5DB")],
               foreground=[("disabled", "#FFFFFF")])
         s.configure("Tool.TButton", padding=(ui_px(8), ui_px(5)))
         s.configure("TEntry", fieldbackground="#FFFFFF", bordercolor=C["border"],
-                    lightcolor="#FFFFFF", darkcolor="#FFFFFF", padding=ui_px(6))
+                    lightcolor="#FFFFFF", darkcolor="#FFFFFF", padding=ui_px(8))
         s.configure("TCombobox", fieldbackground="#FFFFFF", bordercolor=C["border"], padding=ui_px(5))
         s.configure("TSpinbox", fieldbackground="#FFFFFF", bordercolor=C["border"], padding=ui_px(5))
         for w in ("TCheckbutton", "TRadiobutton"):
@@ -1287,7 +1293,7 @@ class App:
         tk.Label(bar, textvariable=self.status, bg="#FFFFFF", fg=C["sub"], font=UI["caption"],
                  anchor="w").pack(side="left", fill="x", expand=True, padx=ui_px(14), pady=ui_px(5))
 
-        side = tk.Frame(self.root, bg=C["side"], width=ui_px(192))
+        side = tk.Frame(self.root, bg=C["side"], width=ui_px(220))
         side.pack(side="left", fill="y")
         side.pack_propagate(False)
         tk.Frame(self.root, bg=C["border"], width=1).pack(side="left", fill="y")
@@ -2790,12 +2796,21 @@ class App:
             self.ensure_passwords([f], go)
 
 
-def main():
-    if platform.system() == "Windows":
+def enable_dpi_awareness():
+    """Render crisply on high-DPI displays; must run before the Tk root is created."""
+    if platform.system() != "Windows":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # Per-monitor-unaware, system DPI.
+    except Exception:
         try:
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)  # Enable high-DPI rendering on Windows.
+            ctypes.windll.user32.SetProcessDPIAware()
         except Exception:
             pass
+
+
+def main():
+    enable_dpi_awareness()
     root = TkinterDnD.Tk() if HAS_DND else tk.Tk()
     App(root)
     root.mainloop()

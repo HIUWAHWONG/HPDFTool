@@ -95,6 +95,8 @@ if not errorlevel 1 set "EXTRA=--hidden-import tkinterdnd2 --collect-all tkinter
 
 set "ICON="
 if exist "%HERE%app.ico" set "ICON=--icon "%HERE%app.ico""
+set "ADD_DATA="
+if exist "%HERE%app.ico" set "ADD_DATA=--add-data "%HERE%app.ico;.""
 
 REM [4/4] Package executable with clean PyInstaller output
 echo %C_BOLD%[4/4] Compiling Standalone Executable%C_RESET%
@@ -104,7 +106,7 @@ echo   %C_GRAY%[INFO]%C_RESET% Packaging %SRC_NAME%.exe (typically 30-90 seconds
     --distpath "%HERE%dist" --workpath "%HERE%build" --specpath "%HERE%build" ^
     --hidden-import fitz --hidden-import pymupdf ^
     --hidden-import PIL._imagingtk --hidden-import PIL._tkinter_finder ^
-    %EXTRA% %ICON% ^
+    %EXTRA% %ICON% %ADD_DATA% ^
     "%SRC%"
 if errorlevel 1 goto :err
 
