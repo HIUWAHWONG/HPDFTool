@@ -53,7 +53,6 @@ except ImportError:
 APP_NAME = "HPDFTool Pro"
 REPO_URL = "https://github.com/HIUWAHWONG/HPDFTool"
 PDF_TYPES = [("PDF files", "*.pdf")]
-ROTATIONS = {"90° clockwise": 90, "180°": 180, "270° clockwise": 270}
 APP_NAME = "HPDFTool Pro"
 
 # ============================================================
@@ -1005,21 +1004,19 @@ def split_job(path, password, text, mode, dest):
     return f"Saved {len(pages)} single-page files: {dest}"
 
 
-def edit_pages_job(path, password, text, degrees, delete, out):
+def apply_page_edits_job(path, password, rotations, deleted, out):
+    """Apply pending rotations and deletions with native page operations; nothing is rasterized."""
     with open_document(path, password) as doc:
-        pages = pages_from(text, doc.page_count)
-        if delete:
-            if len(pages) >= doc.page_count:
+        for index, angle in rotations.items():  # Use original indexes before any deletion.
+            page = doc[index]
+            page.set_rotation((page.rotation + angle) % 360)
+        if deleted:
+            if len(deleted) >= doc.page_count:
                 raise ValueError("Cannot delete every page in the document.")
-            for p in sorted(pages, reverse=True):
-                doc.delete_page(p)
-        else:
-            for p in pages:
-                page = doc[p]
-                page.set_rotation((page.rotation + degrees) % 360)
+            for index in sorted(deleted, reverse=True):
+                doc.delete_page(index)
         doc.save(out, garbage=3, deflate=True)
-    action = f"Deleted {len(pages)} pages" if delete else f"Rotated {len(pages)} pages"
-    return f"{action}: {out}"
+    return f"Saved {len(deleted)} deletions and {len(rotations)} rotations: {out}"
 
 
 def compress_job(path, password, out, downsample):
@@ -1043,6 +1040,216 @@ def unlock_job(path, source_password, out):
     with open_document(path, source_password) as doc:
         doc.save(out, encryption=fitz.PDF_ENCRYPT_NONE, garbage=3, deflate=True)
     return f"Saved an unlocked copy: {out}"
+
+
+def format_pages(indices):
+    """Format sorted 0-based page indexes as 1-based ranges, for example '1, 3-5'."""
+    parts, run = [], []
+    for i in list(indices) + [None]:  # The trailing None flushes the last run.
+        if run and (i is None or i != run[-1] + 1):
+            parts.append(f"{run[0] + 1}" if len(run) == 1 else f"{run[0] + 1}-{run[-1] + 1}")
+            run = []
+        if i is not None:
+            run.append(i)
+    return ", ".join(parts)
+
+
+class PageGrid(tk.Frame):
+    """Scrollable grid of page thumbnails. Click to select; tracks pending rotations and deletions."""
+    THUMB = 112  # Thumbnail width in logical pixels (scaled by ui_px).
+
+    def __init__(self, parent, app, on_change=None, height=260):
+        super().__init__(parent, bg=C["card"])
+        self.app = app
+        self.on_change = on_change  # Called with the selection as a page-range string.
+        self._gen = 0
+        self._reflow_job = None
+        self.path = None
+        self.password = None
+        self.total = 0
+        self.cards = {}
+        self.selected = set()
+        self.rotations = {}
+        self.deleted = set()
+
+        bar = tk.Frame(self, bg=C["card"])
+        bar.pack(fill="x", pady=(0, ui_px(4)))
+        self.info = tk.Label(bar, text="No file loaded", bg=C["card"], fg=C["sub"], font=UI["caption"])
+        self.info.pack(side="left")
+        for text, command in (("Select all", self.select_all), ("Clear", self.clear)):
+            link = tk.Label(bar, text=text, bg=C["card"], fg="#2563EB", font=UI["caption"], cursor="hand2")
+            link.pack(side="right", padx=(ui_px(10), 0))
+            link.bind("<Button-1>", lambda e, c=command: c())
+
+        self.canvas = tk.Canvas(self, bg=C["card"], highlightthickness=1, highlightbackground=C["border"],
+                                height=ui_px(height))
+        vbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=vbar.set)
+        vbar.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.inner = tk.Frame(self.canvas, bg=C["card"])
+        self._win = self.canvas.create_window(0, 0, window=self.inner, anchor="nw")
+        self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>", self._on_canvas_resize)
+
+    # ---------- Loading ----------
+    def load(self, path, password):
+        """Render thumbnails on the worker; pages appear one by one without blocking the UI."""
+        self._gen += 1
+        gen = self._gen
+        self.path, self.password = path, password
+        for child in self.inner.winfo_children():
+            child.destroy()
+        self.cards.clear()
+        self.total = 0
+        self.selected = set()
+        self.rotations.clear()
+        self.deleted.clear()
+        self._update_info()
+        if self.on_change:
+            self.on_change("")
+        width = ui_px(self.THUMB)
+
+        def work(post):
+            with open_document(path, password) as doc:
+                n = doc.page_count
+                post(lambda: self._start(gen, n))
+                for i, page in enumerate(doc):
+                    zoom = width / max(page.rect.width, 1.0)
+                    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+                    thumb = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                    post(lambda g=gen, k=i, im=thumb: self._add_thumb(g, k, im))
+            return n
+
+        self.app.run_task("Rendering previews", work, None, fail("Preview failed"))
+
+    def _start(self, gen, n):
+        if gen != self._gen:
+            return
+        self.total = n
+        self.selected = set(range(n))
+        self._changed()
+
+    def _add_thumb(self, gen, i, image):
+        if gen != self._gen:
+            return
+        photo = ImageTk.PhotoImage(image, master=self)
+        card = tk.Frame(self.inner, bg="#FFFFFF", highlightthickness=3, highlightbackground=C["border"],
+                        cursor="hand2")
+        thumb = tk.Label(card, image=photo, bg="#FFFFFF", bd=0)
+        thumb.pack(padx=ui_px(6), pady=(ui_px(6), 0))
+        number = tk.Label(card, text=f"Page {i + 1}", bg="#FFFFFF", fg=C["text"], font=UI["caption"])
+        number.pack(pady=(ui_px(2), 0))
+        badge = tk.Label(card, text="", bg="#FFFFFF", fg="#2563EB", font=UI["caption"])
+        badge.pack(pady=(0, ui_px(6)))
+        for widget in (card, thumb, number, badge):
+            widget.bind("<Button-1>", lambda e, k=i: self.toggle(k))
+        self.cards[i] = dict(frame=card, badge=badge, photo=photo)
+        self._refresh(i)
+        self._schedule_reflow()
+
+    # ---------- Layout ----------
+    def _on_canvas_resize(self, event):
+        self.canvas.itemconfigure(self._win, width=event.width)
+        self._schedule_reflow()
+
+    def _visible(self):
+        return sorted(i for i in self.cards if i not in self.deleted)
+
+    def _schedule_reflow(self):
+        if self._reflow_job is None:
+            self._reflow_job = self.after(60, self._reflow)
+
+    def _reflow(self):
+        self._reflow_job = None
+        cell = ui_px(self.THUMB) + ui_px(24)
+        cols = max(1, self.canvas.winfo_width() // cell)
+        for card in self.cards.values():
+            card["frame"].grid_forget()
+        for pos, i in enumerate(self._visible()):
+            self.cards[i]["frame"].grid(row=pos // cols, column=pos % cols, padx=ui_px(8), pady=ui_px(8))
+
+    # ---------- Selection ----------
+    def _refresh(self, i):
+        card = self.cards.get(i)
+        if card is None:
+            return
+        on = i in self.selected
+        card["frame"].config(highlightbackground="#2563EB" if on else C["border"])
+        angle = self.rotations.get(i, 0)
+        card["badge"].config(text=f"Rotation {angle}°" if angle else "")
+
+    def _refresh_all(self):
+        for i in self.cards:
+            self._refresh(i)
+
+    def _update_info(self):
+        if not self.total:
+            self.info.config(text="No file loaded")
+            return
+        live = self.total - len(self.deleted)
+        self.info.config(text=f"{len(self.selected)} of {live} pages selected")
+
+    def _changed(self):
+        self._refresh_all()
+        self._update_info()
+        if self.on_change:
+            self.on_change(format_pages(sorted(self.selected)))
+
+    def toggle(self, i):
+        if i in self.deleted:
+            return
+        self.selected ^= {i}
+        self._refresh(i)
+        self._changed()
+
+    def select_all(self):
+        self.selected = set(range(self.total)) - self.deleted
+        self._changed()
+
+    def clear(self):
+        self.selected = set()
+        self._changed()
+
+    def set_from_text(self, text):
+        """Apply a page-range string such as '1, 3-5'. Raises ValueError for invalid input."""
+        indexes = parse_ranges(text, self.total) if text.strip() else []
+        self.selected = set(indexes) - self.deleted
+        self._refresh_all()
+        self._update_info()
+
+    # ---------- Pending edits ----------
+    def rotate(self, degrees):
+        if not self.selected:
+            return False
+        for i in self.selected:
+            angle = (self.rotations.get(i, 0) + degrees) % 360
+            if angle:
+                self.rotations[i] = angle
+            else:
+                self.rotations.pop(i, None)
+        self._refresh_all()
+        return True
+
+    def delete_selected(self):
+        """Hide the selected pages until Undo / Reset. Refuses to remove every page."""
+        if not self.selected or not (set(range(self.total)) - self.deleted - self.selected):
+            return False
+        self.deleted |= self.selected
+        self.selected = set()
+        self._schedule_reflow()
+        self._changed()
+        return True
+
+    def reset(self):
+        self.rotations.clear()
+        self.deleted.clear()
+        self.selected = set(range(self.total))
+        self._schedule_reflow()
+        self._changed()
+
+    def has_pending(self):
+        return bool(self.deleted or self.rotations)
 
 
 class App:
@@ -1385,6 +1592,7 @@ class App:
             self.split_loaded(paths[0])
         elif page == "pages":
             self.pages_var.set(paths[0])
+            self.pages_load(paths[0])
         elif page == "compress":
             self.compress_var.set(paths[0])
         elif page == "wm":
@@ -2301,38 +2509,49 @@ class App:
 
     def build_split(self):
         page = self.page_frame("split")
-        card = make_card(page, "Choose file")
+        card = make_card(page, "PDF file")
         card.pack(fill="x")
         self.split_var = tk.StringVar()
-        self.split_info = tk.StringVar(value="")
         self.file_row(card, self.split_var, lambda: self.pick_pdf(self.split_var, self.split_loaded))
-        tk.Label(card, textvariable=self.split_info, bg=C["card"], fg=C["sub"], font=UI["caption"]).pack(
-            anchor="w", padx=16, pady=(0, 10))
-        c2 = make_card(page, "Page settings")
-        c2.pack(fill="x", pady=(12, 0))
-        wrapped_label(c2, text="Page range, e.g. 1-3,5,8-. An open end includes the last page.").pack(
-            fill="x", padx=ui_px(16))
-        self.split_range = ttk.Entry(c2)
-        self.split_range.pack(fill="x", padx=16, pady=(4, 10))
+        body = make_card(page, "Pages to extract")
+        body.pack(fill="both", expand=True, pady=(12, 0))
+        self.split_grid = PageGrid(body, self, on_change=lambda text: self._set_entry(self.split_range, text))
+        self.split_grid.pack(fill="both", expand=True, padx=ui_px(14), pady=(0, ui_px(6)))
+        row = tk.Frame(body, bg=C["card"])
+        row.pack(fill="x", padx=ui_px(14), pady=(0, ui_px(6)))
+        tk.Label(row, text="Page range", bg=C["card"], fg=C["text"]).pack(side="left", padx=(0, 8))
+        self.split_range = ttk.Entry(row, width=28)
+        self.split_range.pack(side="left")
         self.split_range.insert(0, "1-")
+        self.split_range.bind("<Return>", lambda e: self._range_commit(self.split_grid, self.split_range))
+        self.split_range.bind("<FocusOut>", lambda e: self._range_commit(self.split_grid, self.split_range))
+        opts = tk.Frame(body, bg=C["card"])
+        opts.pack(anchor="w", padx=ui_px(12), pady=(0, ui_px(12)))
         self.split_mode = tk.StringVar(value="one")
-        r = tk.Frame(c2, bg=C["card"])
-        r.pack(anchor="w", padx=12, pady=(0, 14))
-        ttk.Radiobutton(r, text="Extract to one PDF", value="one", variable=self.split_mode).pack(side="left", padx=4)
-        ttk.Radiobutton(r, text="Save each page separately", value="each", variable=self.split_mode).pack(
+        ttk.Radiobutton(opts, text="Extract to one PDF", value="one", variable=self.split_mode).pack(side="left", padx=4)
+        ttk.Radiobutton(opts, text="Save each page separately", value="each", variable=self.split_mode).pack(
             side="left", padx=14)
         ttk.Button(page, text="Split PDF", style="Accent.TButton", command=self.split_run).pack(anchor="e", pady=14)
 
+    def _set_entry(self, entry, text):
+        entry.delete(0, tk.END)
+        entry.insert(0, text)
+
+    def _range_commit(self, grid, entry):
+        try:
+            grid.set_from_text(entry.get())
+        except ValueError as ex:
+            self.set_status(str(ex))
+
     def split_loaded(self, p):
-        self.split_info.set("Reading file...")
-        self.run_task("Reading file", lambda post: describe_pdf(p), lambda text: self.split_info.set(text),
-                      fail("Error"))
+        self.ensure_passwords([p], lambda pws: self.split_grid.load(p, pws.get(p)))
 
     def split_run(self):
         src = self.split_var.get()
         if not src:
             self.notice("Choose a PDF file first.")
             return
+        self._range_commit(self.split_grid, self.split_range)
         text, mode = self.split_range.get(), self.split_mode.get()
         if mode == "one":
             dest = self.ask_save(src, "extract")
@@ -2344,42 +2563,61 @@ class App:
             "Splitting PDF", lambda post: split_job(src, pws.get(src), text, mode, dest),
             lambda msg: self.set_status(msg), fail("Split failed")))
 
+    def pages_load(self, path):
+        self.ensure_passwords([path], lambda pws: self.pages_grid.load(path, pws.get(path)))
+
     def build_pages(self):
         page = self.page_frame("pages")
-        card = make_card(page, "Choose file")
+        card = make_card(page, "PDF file")
         card.pack(fill="x")
         self.pages_var = tk.StringVar()
-        self.file_row(card, self.pages_var, lambda: self.pick_pdf(self.pages_var))
-        c2 = make_card(page, "Pages to change")
-        c2.pack(fill="x", pady=(12, 0))
-        wrapped_label(c2, text="Page range, e.g. 2, 4-6. Rotation is clockwise.").pack(fill="x", padx=ui_px(16))
-        self.pages_range = ttk.Entry(c2)
-        self.pages_range.insert(0, "1-")
-        self.pages_range.pack(fill="x", padx=16, pady=(4, 10))
-        self.rotation = tk.StringVar(value="90° clockwise")
-        r = tk.Frame(c2, bg=C["card"])
-        r.pack(anchor="w", padx=12, pady=(0, 14))
-        tk.Label(r, text="Rotation", bg=C["card"], fg=C["text"]).pack(side="left", padx=(4, 10))
-        ttk.Combobox(r, textvariable=self.rotation, values=list(ROTATIONS), state="readonly", width=16).pack(
-            side="left")
+        self.file_row(card, self.pages_var, lambda: self.pick_pdf(self.pages_var, self.pages_load))
+        body = make_card(page, "Select pages, then rotate or delete")
+        body.pack(fill="both", expand=True, pady=(12, 0))
+        self.pages_grid = PageGrid(body, self, on_change=lambda text: self._set_entry(self.pages_range, text))
+        self.pages_grid.pack(fill="both", expand=True, padx=ui_px(14), pady=(0, ui_px(6)))
+        row = tk.Frame(body, bg=C["card"])
+        row.pack(fill="x", padx=ui_px(14), pady=(0, ui_px(10)))
+        tk.Label(row, text="Page range", bg=C["card"], fg=C["text"]).pack(side="left", padx=(0, 8))
+        self.pages_range = ttk.Entry(row, width=28)
+        self.pages_range.pack(side="left")
+        self.pages_range.bind("<Return>", lambda e: self._range_commit(self.pages_grid, self.pages_range))
+        self.pages_range.bind("<FocusOut>", lambda e: self._range_commit(self.pages_grid, self.pages_range))
         btns = tk.Frame(page, bg=C["bg"])
-        btns.pack(anchor="e", pady=14)
-        ttk.Button(btns, text="Delete pages", command=lambda: self.pages_run(True)).pack(side="left", padx=8)
-        ttk.Button(btns, text="Rotate pages", style="Accent.TButton",
-                   command=lambda: self.pages_run(False)).pack(side="left")
+        btns.pack(fill="x", pady=(12, 0))
+        ttk.Button(btns, text="Rotate 90° CCW", command=lambda: self.pages_rotate(270)).pack(side="left")
+        ttk.Button(btns, text="Rotate 90° CW", command=lambda: self.pages_rotate(90)).pack(side="left", padx=8)
+        ttk.Button(btns, text="Delete selected", command=self.pages_delete).pack(side="left")
+        ttk.Button(btns, text="Undo / Reset", command=self.pages_grid.reset).pack(side="left", padx=8)
+        ttk.Button(btns, text="Save PDF", style="Accent.TButton", command=self.pages_save).pack(side="right")
 
-    def pages_run(self, delete):
-        src = self.pages_var.get()
-        if not src:
+    def pages_rotate(self, degrees):
+        if not self.pages_grid.rotate(degrees):
+            self.notice("Select one or more pages in the grid first.")
+        else:
+            self.set_status("Rotation is pending. Click Save PDF to write it to a new file.")
+
+    def pages_delete(self):
+        if not self.pages_grid.delete_selected():
+            self.notice("Select pages to delete. At least one page must remain.")
+        else:
+            self.set_status("Pages are removed from the preview. Click Save PDF to write the file.")
+
+    def pages_save(self):
+        src, grid = self.pages_var.get(), self.pages_grid
+        if not src or grid.total == 0:
             self.notice("Choose a PDF file first.")
             return
-        text, degrees = self.pages_range.get(), ROTATIONS[self.rotation.get()]
-        out = self.ask_save(src, "deleted" if delete else "rotated")
+        if not grid.has_pending():
+            self.notice("No pending rotations or deletions to save.")
+            return
+        rotations, deleted = dict(grid.rotations), sorted(grid.deleted)
+        out = self.ask_save(src, "edited")
         if not out:
             return
-        self.ensure_passwords([src], lambda pws: self.run_task(
-            "Editing pages", lambda post: edit_pages_job(src, pws.get(src), text, degrees, delete, out),
-            lambda msg: self.set_status(msg), fail("Page edit failed")))
+        password = grid.password
+        self.run_task("Saving PDF", lambda post: apply_page_edits_job(src, password, rotations, deleted, out),
+                      lambda msg: self.set_status(msg), fail("Save failed"))
 
     def build_compress(self):
         page = self.page_frame("compress")
@@ -2508,6 +2746,8 @@ class App:
         self.wm_preview_info = tk.StringVar(value="Choose a PDF file to preview the watermark.")
         wrapped_label(preview, textvariable=self.wm_preview_info
                       ).pack(side="bottom", fill="x", padx=ui_px(12), pady=ui_px(8))
+        self.wm_grid = PageGrid(preview, self, height=170)
+        self.wm_grid.pack(fill="x", padx=ui_px(12), pady=(0, ui_px(8)))
         self.wm_canvas = tk.Canvas(preview, bg=C["canvas"], highlightthickness=0, width=1, height=1)
         self.wm_canvas.pack(fill="both", expand=True, padx=ui_px(12))
         self.wm_canvas.bind("<Configure>", lambda e: self.wm_schedule_preview())
@@ -2554,8 +2794,12 @@ class App:
             self.wm_placeholder(str(ex))
             messagebox.showerror("Cannot open PDF", str(ex))
 
-        self.ensure_passwords([path], lambda pws: self.run_task(
-            "Loading PDF", lambda post: open_document(path, pws.get(path)), loaded, failed))
+        def go(pws):
+            password = pws.get(path)
+            self.wm_grid.load(path, password)
+            self.run_task("Loading PDF", lambda post: open_document(path, password), loaded, failed)
+
+        self.ensure_passwords([path], go)
 
     def wm_update_navigation(self):
         n = self.wm_doc.page_count if self.wm_doc is not None else 0
@@ -2663,6 +2907,10 @@ class App:
         except ValueError as ex:
             messagebox.showinfo("Notice", str(ex))
             return
+        pages = sorted(self.wm_grid.selected)
+        if not pages:
+            messagebox.showinfo("Notice", "Select at least one page to watermark.")
+            return
         base = os.path.splitext(os.path.basename(f))[0]
         out = filedialog.asksaveasfilename(defaultextension=".pdf", filetypes=PDF_TYPES,
                                            initialdir=os.path.dirname(f), initialfile=f"{base}_watermark.pdf")
@@ -2675,14 +2923,14 @@ class App:
             kit = FontKit()
             try:
                 with fitz.open(stream=data, filetype="pdf") as doc:
-                    for pg in doc:
-                        add_watermark(pg, kit, **options)
+                    for index in pages:
+                        add_watermark(doc[index], kit, **options)
                     doc.save(out, garbage=3, deflate=True)
             finally:
                 kit.close()
 
         self.run_task("Applying watermark", work,
-                      lambda _: self.set_status(f"Watermarked PDF saved: {out}"),
+                      lambda _: self.set_status(f"Watermarked {len(pages)} pages: {out}"),
                       fail("Failed"))
 
     # ============================================================
