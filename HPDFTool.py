@@ -23,6 +23,9 @@ In-place editing:
 import os
 import re
 import sys
+import queue
+import threading
+import webbrowser
 import difflib
 import unicodedata
 import ctypes
@@ -39,16 +42,27 @@ except ImportError:  # Legacy package name
     import fitz
 from PIL import Image, ImageTk, ImageDraw
 
+try:  # Optional drag-and-drop; the app works without it.
+    from tkinterdnd2 import TkinterDnD, DND_FILES
+    HAS_DND = True
+except ImportError:
+    TkinterDnD = None
+    DND_FILES = None
+    HAS_DND = False
+
+APP_NAME = "HPDFTool Pro"
+REPO_URL = "https://github.com/HIUWAHWONG/HPDFTool"
+PDF_TYPES = [("PDF files", "*.pdf")]
+ROTATIONS = {"90° clockwise": 90, "180°": 180, "270° clockwise": 270}
 APP_NAME = "HPDFTool Pro"
 
 # ============================================================
 #  Theme colors
 # ============================================================
 C = dict(
-    bg="#F3F5F9", side="#111827", side_hover="#1F2937", side_active="#2563EB",
-    side_text="#9CA3AF", card="#FFFFFF", text="#111827", sub="#6B7280",
-    accent="#2563EB", accent_h="#1D4ED8", border="#E5E7EB", canvas="#D5DAE3",
-    ok="#16A34A", hover="#2563EB", edited="#16A34A",
+    bg="#FFFFFF", side="#F8F9FA", side_hover="#EEF0F3", side_active="#111827", side_text="#4B5563",
+    card="#FFFFFF", text="#111827", sub="#6B7280", accent="#111827", accent_h="#374151",
+    border="#E5E7EB", canvas="#EEF0F3", ok="#16A34A", hover="#111827", edited="#16A34A",
 )
 
 
@@ -76,8 +90,8 @@ def ui_px(value):
 
 
 def ui_fonts():
-    return dict(body=(FONT, 10), caption=(FONT, 9), section=(FONT, 11, "bold"),
-                title=(FONT, 18, "bold"), nav=(FONT, 10), brand=(FONT, 13, "bold"))
+    return dict(body=(FONT, 11), caption=(FONT, 10), section=(FONT, 13, "bold"),
+                title=(FONT, 18, "bold"), nav=(FONT, 11), brand=(FONT, 14, "bold"))
 
 
 UI = ui_fonts()
@@ -893,8 +907,157 @@ def scrollable_area(parent):
     return content
 
 
+# ============================================================
+#  Background-safe PDF jobs (run on the worker thread only; no Tk calls)
+# ============================================================
+def fail(title):
+    """Build an error handler that shows the message in a popup."""
+    return lambda ex: messagebox.showerror(title, str(ex))
+
+
+def resource_path(name):
+    """Locate a bundled file in both source runs and PyInstaller onefile builds."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+
+def open_document(path, password=None):
+    """Open a PDF for processing; raises ValueError with a readable message."""
+    name = os.path.basename(path)
+    try:
+        doc = fitz.open(path)
+    except Exception:
+        raise ValueError(f"{name} could not be read. It may be corrupted or not a PDF.") from None
+    try:
+        if doc.needs_pass and not (password and doc.authenticate(password)):
+            raise ValueError(f"Incorrect or missing password for {name}.")
+        if doc.page_count == 0:
+            raise ValueError(f"{name} has no pages.")
+    except ValueError:
+        doc.close()
+        raise
+    except Exception:
+        doc.close()
+        raise ValueError(f"{name} is damaged and cannot be processed.") from None
+    return doc
+
+
+def pages_from(text, n):
+    return sorted(set(parse_ranges(text, n)))
+
+
+def file_locked(path):
+    try:
+        with fitz.open(path) as doc:
+            return bool(doc.needs_pass)
+    except Exception:
+        return False  # Invalid files are reported when the job opens them.
+
+
+def describe_count(path):
+    try:
+        with fitz.open(path) as doc:
+            return "Encrypted" if doc.needs_pass else doc.page_count
+    except Exception:
+        return "?"
+
+
+def describe_pdf(path):
+    count = describe_count(path)
+    if count == "Encrypted":
+        return "Encrypted PDF. Unlock it in Security first."
+    return "Not a readable PDF." if count == "?" else f"{count} pages"
+
+
+def merge_job(files, passwords, out):
+    """Copy pages natively (links, annotations, form widgets) and rebuild the outline."""
+    result = fitz.open()
+    toc, prev_level = [], 0
+    try:
+        for path in files:
+            with open_document(path, passwords.get(path)) as src_doc:
+                offset = result.page_count
+                result.insert_pdf(src_doc, links=True, annots=True, widgets=True)
+                for level, title, page in src_doc.get_toc(simple=True):
+                    level = max(1, min(level, prev_level + 1))  # Keep outline levels valid.
+                    prev_level = level
+                    toc.append([level, title, page + offset])
+        if toc:
+            result.set_toc(toc)
+        result.save(out, garbage=3, deflate=True)
+    finally:
+        result.close()
+    return f"Merged {len(files)} files: {out}"
+
+
+def split_job(path, password, text, mode, dest):
+    base = os.path.splitext(os.path.basename(path))[0]
+    with open_document(path, password) as src_doc:
+        pages = pages_from(text, src_doc.page_count)
+        if mode == "one":
+            src_doc.select(pages)
+            src_doc.save(dest, garbage=3, deflate=True)
+            return f"Extracted {len(pages)} pages: {dest}"
+        for p in pages:
+            with fitz.open() as one:
+                one.insert_pdf(src_doc, from_page=p, to_page=p, links=True, annots=True, widgets=True)
+                one.save(os.path.join(dest, f"{base}_page{p + 1}.pdf"), garbage=3, deflate=True)
+    return f"Saved {len(pages)} single-page files: {dest}"
+
+
+def edit_pages_job(path, password, text, degrees, delete, out):
+    with open_document(path, password) as doc:
+        pages = pages_from(text, doc.page_count)
+        if delete:
+            if len(pages) >= doc.page_count:
+                raise ValueError("Cannot delete every page in the document.")
+            for p in sorted(pages, reverse=True):
+                doc.delete_page(p)
+        else:
+            for p in pages:
+                page = doc[p]
+                page.set_rotation((page.rotation + degrees) % 360)
+        doc.save(out, garbage=3, deflate=True)
+    action = f"Deleted {len(pages)} pages" if delete else f"Rotated {len(pages)} pages"
+    return f"{action}: {out}"
+
+
+def compress_job(path, password, out, downsample):
+    before = os.path.getsize(path)
+    with open_document(path, password) as doc:
+        if downsample:  # Opt-in: only raster images above 200 DPI are resampled (lossy).
+            doc.rewrite_images(dpi_threshold=200, dpi_target=150, quality=75)
+        doc.save(out, garbage=4, deflate=True)
+    after = os.path.getsize(out)
+    return f"Compressed {before / 1024:.0f} KB to {after / 1024:.0f} KB: {out}"
+
+
+def protect_job(path, source_password, out, new_password):
+    with open_document(path, source_password) as doc:
+        doc.save(out, encryption=fitz.PDF_ENCRYPT_AES_256, user_pw=new_password,
+                 owner_pw=new_password, garbage=3, deflate=True)
+    return f"Password set (AES-256): {out}"
+
+
+def unlock_job(path, source_password, out):
+    with open_document(path, source_password) as doc:
+        doc.save(out, encryption=fitz.PDF_ENCRYPT_NONE, garbage=3, deflate=True)
+    return f"Saved an unlocked copy: {out}"
+
+
 class App:
     PAD = 24
+    TITLES = {"edit": "Text editor", "merge": "Merge PDFs", "split": "Split PDF",
+              "pages": "Rotate & delete pages", "compress": "Compress PDF",
+              "wm": "Watermark", "img": "Export pages as images", "sec": "Security"}
+    HINTS = {"edit": "Edit text in place, or select and copy full paragraphs.",
+             "merge": "Arrange PDF files in order and merge them into one document. Drag rows or use Move up and Move down.",
+             "split": "Extract a page range or save each page as a separate PDF.",
+             "pages": "Rotate or delete pages. Pages are copied natively; their content is not re-rendered.",
+             "compress": "Remove redundant objects. Text and vector graphics are left untouched.",
+             "wm": "Adjust the watermark on the left; preview it on the right. Save applies it to every page.",
+             "img": "Export each complete page as a separate PNG or JPG image.",
+             "sec": "Set an AES-256 open password, or save an unlocked copy of a protected PDF."}
 
     def __init__(self, root):
         global FONT, UI, UI_SCALE
@@ -903,7 +1066,7 @@ class App:
         UI = ui_fonts()
         UI_SCALE = max(0.85, min(root.winfo_fpixels("1i") / 96.0, 3.0))
         for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont", "TkTooltipFont"):
-            tkfont.nametofont(name).configure(family=FONT, size=10)
+            tkfont.nametofont(name).configure(family=FONT, size=11)
         root.option_add("*Font", UI["body"])
         root.title(f"{APP_NAME} - PDF Toolkit")
         available_w = max(800, root.winfo_screenwidth() - ui_px(64))
@@ -912,6 +1075,20 @@ class App:
         root.geometry(f"{width}x{height}")
         root.minsize(min(ui_px(1000), available_w), min(ui_px(640), available_h))
         root.configure(bg=C["bg"])
+        ico_path = resource_path("app.ico")
+        if os.path.exists(ico_path):
+            try:
+                root.iconbitmap(ico_path)  # Title bar and taskbar icon on Windows.
+            except tk.TclError:
+                pass
+
+        # ---- Background worker: jobs run one at a time; results return through the Tk event pump ----
+        self._ui_queue = queue.Queue()
+        self._jobs = queue.Queue()
+        self._active = 0
+        self._preview_gen = 0
+        self._drag_iid = None
+        threading.Thread(target=self._worker_loop, daemon=True).start()
 
         # ---- Editor state ----
         self.src_bytes = None
@@ -945,12 +1122,15 @@ class App:
         self.cover_var = tk.BooleanVar(value=False)
         self.fit_var = tk.BooleanVar(value=False)
         self.status = tk.StringVar(value="Ready")
+        self.activity = tk.StringVar(value="")
 
         self.setup_style()
         self.build_shell()
         self.build_editor()
         self.build_merge()
         self.build_split()
+        self.build_pages()
+        self.build_compress()
         self.build_watermark()
         self.build_images()
         self.build_security()
@@ -959,9 +1139,104 @@ class App:
         root.bind("<Control-o>", lambda e: self.open_pdf())
         root.bind("<Control-s>", lambda e: self.save_pdf())
         root.bind("<Control-z>", lambda e: self.undo_last())
+        if HAS_DND:
+            root.drop_target_register(DND_FILES)
+            root.dnd_bind("<<Drop>>", self.on_drop)
+        self.root.after(50, self._pump)
 
     # ------------------------------------------------------------
-    #  Styles
+    #  Background worker and status bar
+    # ------------------------------------------------------------
+    def _worker_loop(self):
+        while True:
+            work, on_done, on_error = self._jobs.get()
+            try:
+                result = work(self.post)
+            except Exception as ex:
+                self.post(lambda e=ex, f=on_error: self._job_failed(f, e))
+            else:
+                self.post(lambda r=result, f=on_done: self._job_done(f, r))
+
+    def post(self, fn):
+        """Queue a callable for the Tk thread. Safe to call from the worker."""
+        self._ui_queue.put(fn)
+
+    def _pump(self):
+        while True:
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except Exception as ex:  # Keep the event pump alive if one callback fails.
+                self.set_status(f"Error: {ex}")
+        self.root.after(50, self._pump)
+
+    def run_task(self, label, work, on_done=None, on_error=None):
+        """Queue work(post) on the worker; on_done(result) or on_error(ex) runs on the Tk thread."""
+        self._active += 1
+        self.activity.set(label)
+        self.progress.start(14)
+        self.root.config(cursor="watch")
+        self._jobs.put((work, on_done, on_error))
+
+    def _job_done(self, on_done, result):
+        self._job_end()
+        if on_done:
+            on_done(result)
+
+    def _job_failed(self, on_error, ex):
+        self._job_end()
+        if on_error:
+            on_error(ex)
+        else:
+            messagebox.showerror("Error", str(ex))
+
+    def _job_end(self):
+        self._active = max(0, self._active - 1)
+        if self._active == 0:
+            self.progress.stop()
+            self.activity.set("")
+            self.root.config(cursor="")
+
+    def set_status(self, msg):
+        self.status.set(msg)
+        self.root.update_idletasks()
+
+    def ensure_passwords(self, paths, proceed):
+        """Probe locked inputs on the worker, ask for their passwords on the Tk thread, then call proceed."""
+        def probe(post):
+            return [p for p in paths if file_locked(p)]
+
+        def ask(locked):
+            passwords = {}
+            for path in locked:
+                pw = simpledialog.askstring("Password required",
+                                            f"Enter the password for {os.path.basename(path)}:",
+                                            show="*", parent=self.root)
+                if not pw:
+                    self.set_status("Canceled. A password is required for a protected file.")
+                    return
+                passwords[path] = pw
+            proceed(passwords)
+
+        self.run_task("Checking files", probe, ask, fail("Error"))
+
+    @staticmethod
+    def output_path(src, suffix, ext=".pdf"):
+        folder, name = os.path.split(src)
+        return folder, f"{os.path.splitext(name)[0]}_{suffix}{ext}"
+
+    def ask_save(self, src, suffix, ext=".pdf"):
+        """Save dialog that defaults to the source file's folder and a derived name."""
+        folder, name = self.output_path(src, suffix, ext)
+        types = PDF_TYPES if ext == ".pdf" else [("Text files", "*.txt")]
+        return filedialog.asksaveasfilename(defaultextension=ext, filetypes=types,
+                                            initialdir=folder, initialfile=name)
+
+    # ------------------------------------------------------------
+    #  Styles and shell
     # ------------------------------------------------------------
     def setup_style(self):
         s = ttk.Style()
@@ -972,18 +1247,18 @@ class App:
         s.configure("TLabel", background=C["bg"], foreground=C["text"])
         s.configure("Card.TLabel", background=C["card"])
         s.configure("Sub.TLabel", background=C["card"], foreground=C["sub"], font=UI["caption"])
-        s.configure("TButton", padding=(ui_px(12), ui_px(7)), background=C["card"], foreground=C["text"],
-                    bordercolor="#D1D5DB", lightcolor=C["card"], darkcolor=C["card"], relief="solid", borderwidth=1)
-        s.map("TButton", background=[("active", "#EEF2FF"), ("disabled", "#F3F4F6")],
+        s.configure("TButton", padding=(ui_px(14), ui_px(9)), background="#FFFFFF", foreground=C["text"],
+                    bordercolor=C["border"], lightcolor="#FFFFFF", darkcolor="#FFFFFF", relief="solid", borderwidth=1)
+        s.map("TButton", background=[("active", "#F3F4F6"), ("disabled", "#F9FAFB")],
               foreground=[("disabled", "#9CA3AF")])
         s.configure("Accent.TButton", background=C["accent"], foreground="#FFFFFF",
                     bordercolor=C["accent"], lightcolor=C["accent"], darkcolor=C["accent"],
-                    font=(FONT, 10, "bold"))
-        s.map("Accent.TButton", background=[("active", C["accent_h"]), ("disabled", "#93C5FD")],
+                    font=(FONT, 11, "bold"))
+        s.map("Accent.TButton", background=[("active", C["accent_h"]), ("disabled", "#D1D5DB")],
               foreground=[("disabled", "#FFFFFF")])
         s.configure("Tool.TButton", padding=(ui_px(8), ui_px(5)))
         s.configure("TEntry", fieldbackground="#FFFFFF", bordercolor=C["border"],
-                    lightcolor="#FFFFFF", darkcolor="#FFFFFF", padding=ui_px(6))
+                    lightcolor="#FFFFFF", darkcolor="#FFFFFF", padding=ui_px(8))
         s.configure("TCombobox", fieldbackground="#FFFFFF", bordercolor=C["border"], padding=ui_px(5))
         s.configure("TSpinbox", fieldbackground="#FFFFFF", bordercolor=C["border"], padding=ui_px(5))
         for w in ("TCheckbutton", "TRadiobutton"):
@@ -992,50 +1267,62 @@ class App:
                   foreground=[("disabled", "#9CA3AF")])
         s.configure("Treeview", rowheight=ui_px(30), background="#FFFFFF", fieldbackground="#FFFFFF",
                     bordercolor=C["border"], borderwidth=0, font=UI["body"])
-        s.configure("Treeview.Heading", background="#F9FAFB", foreground=C["text"],
+        s.configure("Treeview.Heading", background="#F8F9FA", foreground=C["text"],
                     font=UI["body"], relief="flat", padding=ui_px(6))
-        s.map("Treeview", background=[("selected", "#DBEAFE")], foreground=[("selected", C["text"])])
+        s.map("Treeview", background=[("selected", "#E5E7EB")], foreground=[("selected", C["text"])])
         for o in ("Vertical", "Horizontal"):
             s.configure(f"{o}.TScrollbar", background="#C4CAD4", troughcolor=C["bg"],
                         bordercolor=C["bg"], lightcolor="#C4CAD4", darkcolor="#C4CAD4",
                         arrowsize=ui_px(12), relief="flat")
         s.configure("Horizontal.TProgressbar", background=C["accent"], troughcolor="#E5E7EB",
                     bordercolor="#E5E7EB", lightcolor=C["accent"], darkcolor=C["accent"])
+        s.configure("Activity.Horizontal.TProgressbar", background=C["accent"], troughcolor="#FFFFFF",
+                    bordercolor="#FFFFFF", lightcolor=C["accent"], darkcolor=C["accent"])
         s.configure("TScale", background=C["card"])
         s.configure("TSeparator", background=C["border"])
 
-    # ------------------------------------------------------------
-    #  Shell: sidebar, content area, and status bar
-    # ------------------------------------------------------------
     def build_shell(self):
+        # Status bar. Right-hand items are packed first so the status text yields space to them.
         bar = tk.Frame(self.root, bg="#FFFFFF", height=ui_px(30), highlightbackground=C["border"], highlightthickness=1)
         bar.pack(side="bottom", fill="x")
-        side = tk.Frame(self.root, bg=C["side"], width=ui_px(192))
+        self.progress = ttk.Progressbar(bar, mode="indeterminate", length=ui_px(110),
+                                        style="Activity.Horizontal.TProgressbar")
+        self.progress.pack(side="right", padx=ui_px(14), pady=ui_px(8))
+        tk.Label(bar, textvariable=self.activity, bg="#FFFFFF", fg=C["sub"], font=UI["caption"]).pack(
+            side="right", padx=ui_px(10))
+        tk.Label(bar, textvariable=self.status, bg="#FFFFFF", fg=C["sub"], font=UI["caption"],
+                 anchor="w").pack(side="left", fill="x", expand=True, padx=ui_px(14), pady=ui_px(5))
+
+        side = tk.Frame(self.root, bg=C["side"], width=ui_px(220))
         side.pack(side="left", fill="y")
         side.pack_propagate(False)
-        tk.Label(side, text=APP_NAME, bg=C["side"], fg="#FFFFFF",
-                 font=UI["brand"]).pack(anchor="w", padx=ui_px(18), pady=(ui_px(24), 2))
-        tk.Label(side, text="Everyday PDF tools", bg=C["side"], fg=C["side_text"],
-                 font=UI["caption"]).pack(anchor="w", padx=ui_px(18), pady=(0, ui_px(22)))
+        tk.Frame(self.root, bg=C["border"], width=1).pack(side="left", fill="y")
+        tk.Label(side, text=APP_NAME, bg=C["side"], fg=C["text"], font=UI["brand"]).pack(
+            anchor="w", padx=ui_px(18), pady=(ui_px(24), 2))
+        tk.Label(side, text="Everyday PDF tools", bg=C["side"], fg=C["sub"], font=UI["caption"]).pack(
+            anchor="w", padx=ui_px(18), pady=(0, ui_px(18)))
 
         self.nav = {}
         items = [("edit", "Text editor"), ("merge", "Merge PDFs"), ("split", "Split PDF"),
+                 ("pages", "Rotate & delete"), ("compress", "Compress"),
                  ("wm", "Watermark"), ("img", "Pages to images"), ("sec", "Security")]
         for key, label in items:
             lb = tk.Label(side, text=label, bg=C["side"], fg=C["side_text"], anchor="w",
-                          font=UI["nav"], padx=ui_px(16), pady=ui_px(11), cursor="hand2")
+                          font=UI["nav"], padx=ui_px(16), pady=ui_px(9), cursor="hand2")
             lb.pack(fill="x", padx=ui_px(10), pady=2)
             lb.bind("<Button-1>", lambda e, k=key: self.show_page(k))
             lb.bind("<Enter>", lambda e, w=lb, k=key: w.config(bg=C["side_hover"]) if self.cur != k else None)
             lb.bind("<Leave>", lambda e, w=lb, k=key: w.config(bg=C["side"]) if self.cur != k else None)
             self.nav[key] = lb
-        tk.Label(side, text="Ctrl+O  Open PDF\nCtrl+S  Save edits\nCtrl+Z  Undo edit", bg=C["side"], fg=C["side_text"],
-                 font=UI["caption"], justify="left").pack(side="bottom", anchor="w", padx=ui_px(18), pady=ui_px(18))
+        tk.Button(side, text="About & licenses", command=self.show_about, bg=C["side"], fg=C["side_text"],
+                  activebackground=C["side_hover"], relief="flat", bd=0, font=UI["caption"],
+                  cursor="hand2").pack(side="bottom", anchor="w", padx=ui_px(18), pady=ui_px(6))
+        tk.Label(side, text="Ctrl+O  Open PDF\nCtrl+S  Save edits\nCtrl+Z  Undo edit", bg=C["side"],
+                 fg=C["side_text"], font=UI["caption"], justify="left").pack(
+            side="bottom", anchor="w", padx=ui_px(18), pady=ui_px(12))
 
         right = tk.Frame(self.root, bg=C["bg"])
         right.pack(side="left", fill="both", expand=True)
-        tk.Label(bar, textvariable=self.status, bg="#FFFFFF", fg=C["sub"], font=UI["caption"],
-                 anchor="w", width=1).pack(fill="x", padx=ui_px(14), pady=ui_px(5))
         self.header = tk.Label(right, text="", bg=C["bg"], fg=C["text"], font=UI["title"], anchor="w")
         self.header.pack(fill="x", padx=ui_px(20), pady=(ui_px(18), ui_px(3)))
         self.page_hint = wrapped_label(right, text="", bg=C["bg"])
@@ -1051,15 +1338,6 @@ class App:
         self.pages[key] = f
         return f
 
-    TITLES = {"edit": "Text editor", "merge": "Merge PDFs", "split": "Split / extract pages",
-              "wm": "Watermark", "img": "Export pages as images", "sec": "Security"}
-    HINTS = {"edit": "Edit text in place, or select and copy full paragraphs.",
-             "merge": "Arrange PDF files in order and merge them into one document.",
-             "split": "Extract a page range or save each page as a separate PDF.",
-             "wm": "Adjust the watermark on the left; preview it on the right. Save applies it to every page.",
-             "img": "Export each complete page as a separate PNG or JPG image.",
-             "sec": "Protect a PDF with a password or remove existing password protection."}
-
     def show_page(self, key):
         self.cur = key
         for k, lb in self.nav.items():
@@ -1067,17 +1345,12 @@ class App:
                       fg="#FFFFFF" if k == key else C["side_text"])
         self.pages[key].tkraise()
         self.header.config(text=self.TITLES[key])
-        self.page_hint.config(text=self.HINTS[key])
+        hint = self.HINTS[key]
+        if HAS_DND:
+            hint += " Drop PDF files anywhere in the window to load them."
+        self.page_hint.config(text=hint)
         if key == "wm":
             self.wm_schedule_preview()
-
-    def set_status(self, msg):
-        self.status.set(msg)
-        self.root.update_idletasks()
-
-    def busy(self, on=True):
-        self.root.config(cursor="watch" if on else "")
-        self.root.update_idletasks()
 
     def file_row(self, parent, var, cmd, text="Choose file"):
         row = tk.Frame(parent, bg=C["card"])
@@ -1087,18 +1360,67 @@ class App:
         ttk.Button(row, text=text, command=cmd).pack(side="left", padx=(ui_px(10), 0))
 
     def pick_pdf(self, var, after=None):
-        p = filedialog.askopenfilename(title="Choose PDF", filetypes=[("PDF files", "*.pdf")])
+        p = filedialog.askopenfilename(title="Choose PDF", filetypes=PDF_TYPES)
         if p:
             var.set(p)
             if after:
                 after(p)
 
-    @staticmethod
-    def ask_password(doc, path):
-        if not doc.needs_pass:
-            return True
-        pw = simpledialog.askstring("Password required", f"Enter the password for {os.path.basename(path)}:", show="*")
-        return bool(pw) and bool(doc.authenticate(pw))
+    def notice(self, text):
+        messagebox.showinfo("Notice", text)
+
+    def on_drop(self, event):
+        """Route dropped PDFs to the tool that is currently open."""
+        paths = [p for p in self.root.tk.splitlist(event.data) if p.lower().endswith(".pdf")]
+        if not paths:
+            self.set_status("Only PDF files can be loaded. Drop a .pdf file to continue.")
+            return event.action
+        page = self.cur
+        if page == "edit":
+            self.open_path(paths[0])
+        elif page == "merge":
+            self.merge_add_paths(paths)
+        elif page == "split":
+            self.split_var.set(paths[0])
+            self.split_loaded(paths[0])
+        elif page == "pages":
+            self.pages_var.set(paths[0])
+        elif page == "compress":
+            self.compress_var.set(paths[0])
+        elif page == "wm":
+            self.wm_var.set(paths[0])
+            self.wm_load_pdf(paths[0])
+        elif page == "img":
+            self.img_var.set(paths[0])
+        elif page == "sec":
+            self.sec_var.set(paths[0])
+        if len(paths) > 1:
+            self.set_status(f"Loaded {os.path.basename(paths[0])}. Drop files one tool at a time for other inputs.")
+        return event.action
+
+    def show_about(self):
+        dlg = tk.Toplevel(self.root)
+        dlg.title("About & Open-Source Licenses")
+        dlg.configure(bg=C["card"])
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        body = tk.Frame(dlg, bg=C["card"])
+        body.pack(padx=24, pady=20)
+        tk.Label(body, text=APP_NAME, bg=C["card"], fg=C["text"], font=UI["title"]).pack(anchor="w")
+        text = ("HPDFTool is free software licensed under the GNU Affero General Public License v3.0 "
+                "or later (AGPL-3.0-or-later). See the LICENSE file for the full terms.\n\n"
+                "Built on open-source software:\n"
+                "  • PyMuPDF (fitz): GNU AGPL-3.0\n"
+                "  • Python and tkinter: Python Software Foundation License\n"
+                "  • Pillow: HPND license\n"
+                "  • tkinterdnd2 (optional drag-and-drop): MIT license\n\n"
+                "All files are processed locally. No network access is used.")
+        tk.Label(body, text=text, bg=C["card"], fg=C["sub"], font=UI["body"], justify="left",
+                 wraplength=ui_px(480), anchor="w").pack(anchor="w", pady=(8, 10))
+        link = tk.Label(body, text=REPO_URL, bg=C["card"], fg=C["accent"], font=UI["body"], cursor="hand2")
+        link.pack(anchor="w")
+        link.bind("<Button-1>", lambda e: webbrowser.open(REPO_URL))
+        ttk.Button(body, text="Close", command=dlg.destroy).pack(anchor="e", pady=(14, 0))
 
     # ============================================================
     #  1. Text editor
@@ -1237,18 +1559,25 @@ class App:
 
     # ---------- Open / save ----------
     def open_pdf(self):
-        p = filedialog.askopenfilename(title="Open PDF", filetypes=[("PDF files", "*.pdf")])
-        if not p:
-            return
-        try:
-            doc = fitz.open(p)
-            if not self.ask_password(doc, p):
-                messagebox.showerror("Error", "Incorrect password or canceled.")
-                return
-            self.src_bytes = doc.tobytes(encryption=fitz.PDF_ENCRYPT_NONE)
-            doc.close()
+        p = filedialog.askopenfilename(title="Open PDF", filetypes=PDF_TYPES)
+        if p:
+            self.open_path(p)
+
+    @staticmethod
+    def _load_bytes(path, password):
+        with open_document(path, password) as doc:
+            return doc.tobytes(encryption=fitz.PDF_ENCRYPT_NONE), doc.page_count
+
+    def open_path(self, p):
+        self.cancel_entry()
+        self._preview_gen += 1  # Discard previews still pending for the previous document.
+        name = os.path.basename(p)
+
+        def opened(result):
+            data, count = result
+            self.src_bytes = data
             self.src_path = p
-            self.orig_doc = fitz.open("pdf", self.src_bytes)
+            self.orig_doc = fitz.open("pdf", data)
             self.view_doc = self.orig_doc
             self.edits.clear()
             self.edit_order.clear()
@@ -1260,40 +1589,47 @@ class App:
             self.update_mode_lock()
             self.fit_width(render=False)
             self.render()
-            self.set_status(f"Opened {os.path.basename(p)} ({self.orig_doc.page_count} pages)")
-        except Exception as ex:
-            messagebox.showerror("Error", f"Cannot open PDF: {ex}")
+            self.set_status(f"Opened {name} ({count} pages)")
+
+        self.ensure_passwords([p], lambda pws: self.run_task(
+            "Opening PDF", lambda post: self._load_bytes(p, pws.get(p)), opened, fail("Cannot open PDF")))
 
     def save_pdf(self):
         if not self.orig_doc:
             return
         if not self.edits:
-            messagebox.showinfo("Notice", "No changes to save.\nClick text on a page to start editing.")
+            self.set_status("No changes to save. Click text on a page to edit it.")
             return
         base = os.path.splitext(os.path.basename(self.src_path))[0]
         out = filedialog.asksaveasfilename(
-            defaultextension=".pdf", filetypes=[("PDF files", "*.pdf")],
-            initialfile=f"{base}_edited.pdf", initialdir=os.path.dirname(self.src_path))
+            defaultextension=".pdf", filetypes=PDF_TYPES, initialfile=f"{base}_edited.pdf",
+            initialdir=os.path.dirname(self.src_path))
         if not out:
             return
-        try:
-            self.busy()
-            doc, warns, labels = apply_edits(self.src_bytes, list(self.edits.values()),
-                                             self.cover_var.get(), self.fit_var.get(), self.user_font)
-            doc.save(out, garbage=3, deflate=True)
-            doc.close()
-            self.busy(False)
-            msg = f"Saved {len(self.edits)} edits:\n{out}"
+        edits = list(self.edits.values())
+        src_bytes, cover, fit, font_path = self.src_bytes, self.cover_var.get(), self.fit_var.get(), self.user_font
+
+        def work(post):
+            doc, warns, labels = apply_edits(src_bytes, edits, cover, fit, font_path)
+            try:
+                doc.save(out, garbage=3, deflate=True)
+            finally:
+                doc.close()
+            return warns, labels
+
+        def done(result):
+            warns, labels = result
             alt = sum(1 for l in labels if l.startswith("≈"))
-            if alt:
-                msg += f"\n\n{alt} edits use fallback fonts (marked with ≈). Choose a fallback font for a closer match."
-            if warns:
-                msg += "\n\nNote: " + "; ".join(warns)
-            messagebox.showinfo("Saved", msg)
-            self.set_status(f"Saved: {out}")
-        except Exception as ex:
-            self.busy(False)
-            messagebox.showerror("Save failed", str(ex))
+            self.set_status(f"Saved {len(edits)} edits: {out}")
+            if alt or warns:
+                msg = f"Saved {len(edits)} edits:\n{out}"
+                if alt:
+                    msg += f"\n\n{alt} edits use fallback fonts (marked with ≈). Choose a fallback font for a closer match."
+                if warns:
+                    msg += "\n\nNote: " + "; ".join(warns)
+                messagebox.showinfo("Saved", msg)
+
+        self.run_task("Saving edits", work, done, fail("Save failed"))
 
     # ---------- Page rendering ----------
     def _page_from_entry(self):
@@ -1367,25 +1703,45 @@ class App:
             self.set_status("This page has no editable text; it may be a scan or image.")
 
     def refresh_view(self):
-        """Rebuild the preview after edits or option changes."""
+        """Rebuild the preview after edits or option changes, on the worker thread."""
         if not self.orig_doc:
             return
         self.clear_selection(repaint=False)
-        if self.edits:
-            try:
-                self.busy()
-                vals = [self.edits[k] for k in self.edits]
-                self.view_doc, warns, labels = apply_edits(self.src_bytes, vals, self.cover_var.get(),
-                                                           self.fit_var.get(), self.user_font)
-                for e, l in zip(vals, labels):
-                    e["label"] = l
-                if warns:
-                    self.set_status("Note: " + "; ".join(warns))
-            finally:
-                self.busy(False)
-        else:
-            self.view_doc = self.orig_doc
         self.update_tree()
+        self._preview_gen += 1
+        gen = self._preview_gen
+        if not self.edits:
+            self._swap_view(self.orig_doc)
+            return
+        vals = list(self.edits.values())
+        src_bytes, cover, fit, font_path = self.src_bytes, self.cover_var.get(), self.fit_var.get(), self.user_font
+
+        def work(post):
+            if gen != self._preview_gen:  # A newer edit superseded this preview.
+                return None
+            return apply_edits(src_bytes, vals, cover, fit, font_path)
+
+        def done(result):
+            if result is None:
+                return
+            doc, warns, labels = result
+            if gen != self._preview_gen:
+                doc.close()
+                return
+            for e, label in zip(vals, labels):
+                e["label"] = label
+            self._swap_view(doc)
+            self.update_tree()
+            if warns:
+                self.set_status("Note: " + "; ".join(warns))
+
+        self.run_task("Updating preview", work, done)
+
+    def _swap_view(self, doc):
+        old = self.view_doc
+        self.view_doc = doc
+        if old is not None and old is not self.orig_doc and old is not doc:
+            old.close()
         self.render()
 
     # ---------- Coordinates / hit testing ----------
@@ -1504,7 +1860,7 @@ class App:
             ov = Image.new("RGBA", img.size, (0, 0, 0, 0))
             d = ImageDraw.Draw(ov)
             for x0, y0, x1, y1 in self.sel_rects:
-                d.rectangle([x0 * z - 1, y0 * z - 1, x1 * z + 1, y1 * z + 1], fill=(37, 99, 235, 80))
+                d.rectangle([x0 * z - 1, y0 * z - 1, x1 * z + 1, y1 * z + 1], fill=(55, 65, 81, 70))
             img = Image.alpha_composite(img.convert("RGBA"), ov).convert("RGB")
         self.tk_image = ImageTk.PhotoImage(img)
 
@@ -1859,12 +2215,15 @@ class App:
         card = make_card(page, "Files in merge order")
         card.pack(fill="both", expand=True)
         tb = tk.Frame(card, bg=C["card"])
-        tb.pack(fill="x", padx=14, pady=(6, 8))
+        tb.pack(fill="x", padx=ui_px(14), pady=(ui_px(6), ui_px(8)))
         ttk.Button(tb, text="Add files", command=self.merge_add).pack(side="left")
-        ttk.Button(tb, text="Move up", style="Tool.TButton", command=lambda: self.merge_move(-1)).pack(side="left", padx=(14, 4))
-        ttk.Button(tb, text="Move down", style="Tool.TButton", command=lambda: self.merge_move(1)).pack(side="left", padx=4)
-        ttk.Button(tb, text="Remove", style="Tool.TButton", command=self.merge_remove).pack(side="left", padx=4)
-        ttk.Button(tb, text="Clear", style="Tool.TButton", command=lambda: self.merge_tree.delete(*self.merge_tree.get_children())).pack(side="left", padx=4)
+        ttk.Button(tb, text="Move up", style="Tool.TButton", command=lambda: self.merge_move(-1)).pack(
+            side="left", padx=(ui_px(14), ui_px(4)))
+        ttk.Button(tb, text="Move down", style="Tool.TButton", command=lambda: self.merge_move(1)).pack(
+            side="left", padx=ui_px(4))
+        ttk.Button(tb, text="Remove", style="Tool.TButton", command=self.merge_remove).pack(side="left", padx=ui_px(4))
+        ttk.Button(tb, text="Clear", style="Tool.TButton",
+                   command=lambda: self.merge_tree.delete(*self.merge_tree.get_children())).pack(side="left", padx=ui_px(4))
         ttk.Button(tb, text="Merge PDFs", style="Accent.TButton", command=self.merge_run).pack(side="right")
         table = tk.Frame(card, bg=C["card"])
         table.pack(fill="both", expand=True, padx=ui_px(14), pady=(0, ui_px(14)))
@@ -1881,55 +2240,65 @@ class App:
         hbar.pack(side="bottom", fill="x")
         self.merge_tree.configure(yscrollcommand=vbar.set, xscrollcommand=hbar.set)
         self.merge_tree.pack(side="left", fill="both", expand=True)
+        self.merge_tree.bind("<ButtonPress-1>", self.merge_drag_start)
+        self.merge_tree.bind("<B1-Motion>", self.merge_drag_motion)
+        self.merge_tree.bind("<ButtonRelease-1>", self.merge_drag_end)
 
     def merge_add(self):
-        for f in filedialog.askopenfilenames(title="Choose PDF", filetypes=[("PDF files", "*.pdf")]):
-            try:
-                with fitz.open(f) as d:
-                    n = "Encrypted" if d.needs_pass else d.page_count
-            except Exception:
-                n = "?"
-            self.merge_tree.insert("", "end", values=(os.path.basename(f), n, f))
+        self.merge_add_paths(filedialog.askopenfilenames(title="Choose PDF files", filetypes=PDF_TYPES))
 
-    def merge_move(self, d):
+    def merge_add_paths(self, paths):
+        listed = {self.merge_tree.item(i, "values")[2] for i in self.merge_tree.get_children()}
+        new = []
+        for p in paths:
+            if p and p not in listed:
+                listed.add(p)
+                new.append(p)
+        if not new:
+            return
+
+        def insert(rows):
+            for p, count in rows:
+                self.merge_tree.insert("", "end", values=(os.path.basename(p), count, p))
+
+        self.run_task("Reading files", lambda post: [(p, describe_count(p)) for p in new], insert, fail("Error"))
+
+    def merge_move(self, step):
         sel = list(self.merge_tree.selection())
-        if d > 0:
+        if step > 0:
             sel.reverse()
         for iid in sel:
-            self.merge_tree.move(iid, "", self.merge_tree.index(iid) + d)
+            self.merge_tree.move(iid, "", self.merge_tree.index(iid) + step)
 
     def merge_remove(self):
         for iid in self.merge_tree.selection():
             self.merge_tree.delete(iid)
 
+    def merge_drag_start(self, ev):
+        self._drag_iid = self.merge_tree.identify_row(ev.y) or None
+
+    def merge_drag_motion(self, ev):
+        if not self._drag_iid:
+            return
+        target = self.merge_tree.identify_row(ev.y)
+        if target and target != self._drag_iid:
+            self.merge_tree.move(self._drag_iid, "", self.merge_tree.index(target))
+
+    def merge_drag_end(self, ev):
+        self._drag_iid = None
+
     def merge_run(self):
         files = [self.merge_tree.item(i, "values")[2] for i in self.merge_tree.get_children()]
         if len(files) < 2:
-            messagebox.showinfo("Notice", "Add at least two PDF files.")
+            self.notice("Add at least two PDF files.")
             return
-        out = filedialog.asksaveasfilename(defaultextension=".pdf", filetypes=[("PDF files", "*.pdf")], initialfile="merged.pdf")
+        out = self.ask_save(files[0], "merged")
         if not out:
             return
-        try:
-            self.busy()
-            res = fitz.open()
-            for f in files:
-                with fitz.open(f) as src:
-                    if not self.ask_password(src, f):
-                        raise ValueError(f"Cannot open encrypted PDF: {os.path.basename(f)}")
-                    res.insert_pdf(src)
-            res.save(out, garbage=3, deflate=True)
-            res.close()
-            self.busy(False)
-            self.set_status(f"Merged {len(files)} files: {out}")
-            messagebox.showinfo("Success", f"Merged {len(files)} files:\n{out}")
-        except Exception as ex:
-            self.busy(False)
-            messagebox.showerror("Merge failed", str(ex))
+        self.ensure_passwords(files, lambda pws: self.run_task(
+            "Merging PDFs", lambda post: merge_job(files, pws, out),
+            lambda msg: self.set_status(msg), fail("Merge failed")))
 
-    # ============================================================
-    #  3. Split PDF
-    # ============================================================
     def build_split(self):
         page = self.page_frame("split")
         card = make_card(page, "Choose file")
@@ -1937,12 +2306,12 @@ class App:
         self.split_var = tk.StringVar()
         self.split_info = tk.StringVar(value="")
         self.file_row(card, self.split_var, lambda: self.pick_pdf(self.split_var, self.split_loaded))
-        tk.Label(card, textvariable=self.split_info, bg=C["card"], fg=C["sub"], font=UI["caption"]).pack(anchor="w", padx=16, pady=(0, 10))
-
+        tk.Label(card, textvariable=self.split_info, bg=C["card"], fg=C["sub"], font=UI["caption"]).pack(
+            anchor="w", padx=16, pady=(0, 10))
         c2 = make_card(page, "Page settings")
         c2.pack(fill="x", pady=(12, 0))
-        wrapped_label(c2, text="Page range, e.g. 1-3,5,8-. An open end includes the last page."
-                      ).pack(fill="x", padx=ui_px(16))
+        wrapped_label(c2, text="Page range, e.g. 1-3,5,8-. An open end includes the last page.").pack(
+            fill="x", padx=ui_px(16))
         self.split_range = ttk.Entry(c2)
         self.split_range.pack(fill="x", padx=16, pady=(4, 10))
         self.split_range.insert(0, "1-")
@@ -1950,54 +2319,97 @@ class App:
         r = tk.Frame(c2, bg=C["card"])
         r.pack(anchor="w", padx=12, pady=(0, 14))
         ttk.Radiobutton(r, text="Extract to one PDF", value="one", variable=self.split_mode).pack(side="left", padx=4)
-        ttk.Radiobutton(r, text="Save each page separately", value="each", variable=self.split_mode).pack(side="left", padx=14)
+        ttk.Radiobutton(r, text="Save each page separately", value="each", variable=self.split_mode).pack(
+            side="left", padx=14)
         ttk.Button(page, text="Split PDF", style="Accent.TButton", command=self.split_run).pack(anchor="e", pady=14)
 
     def split_loaded(self, p):
-        try:
-            with fitz.open(p) as d:
-                self.split_info.set(f"{d.page_count} pages" if not d.needs_pass else "Encrypted PDF. Unlock it in Security first.")
-        except Exception as ex:
-            self.split_info.set(str(ex))
+        self.split_info.set("Reading file...")
+        self.run_task("Reading file", lambda post: describe_pdf(p), lambda text: self.split_info.set(text),
+                      fail("Error"))
 
     def split_run(self):
-        f = self.split_var.get()
-        if not f:
-            messagebox.showinfo("Notice", "Choose a PDF file first.")
+        src = self.split_var.get()
+        if not src:
+            self.notice("Choose a PDF file first.")
             return
-        try:
-            src = fitz.open(f)
-            pages = parse_ranges(self.split_range.get(), src.page_count)
-            base = os.path.splitext(os.path.basename(f))[0]
-            self.busy()
-            if self.split_mode.get() == "one":
-                self.busy(False)
-                out = filedialog.asksaveasfilename(defaultextension=".pdf", filetypes=[("PDF files", "*.pdf")], initialfile=f"{base}_extract.pdf")
-                if not out:
-                    return
-                self.busy()
-                src.select(pages)
-                src.save(out, garbage=3, deflate=True)
-                msg = out
-            else:
-                self.busy(False)
-                folder = filedialog.askdirectory(title="Choose output folder")
-                if not folder:
-                    return
-                self.busy()
-                for p in pages:
-                    d = fitz.open()
-                    d.insert_pdf(src, from_page=p, to_page=p)
-                    d.save(os.path.join(folder, f"{base}_page{p + 1}.pdf"))
-                    d.close()
-                msg = f"{folder} ({len(pages)} files)"
-            src.close()
-            self.busy(False)
-            self.set_status("Split complete")
-            messagebox.showinfo("Success", f"Split complete:\n{msg}")
-        except Exception as ex:
-            self.busy(False)
-            messagebox.showerror("Split failed", str(ex))
+        text, mode = self.split_range.get(), self.split_mode.get()
+        if mode == "one":
+            dest = self.ask_save(src, "extract")
+        else:
+            dest = filedialog.askdirectory(title="Choose output folder", initialdir=os.path.dirname(src))
+        if not dest:
+            return
+        self.ensure_passwords([src], lambda pws: self.run_task(
+            "Splitting PDF", lambda post: split_job(src, pws.get(src), text, mode, dest),
+            lambda msg: self.set_status(msg), fail("Split failed")))
+
+    def build_pages(self):
+        page = self.page_frame("pages")
+        card = make_card(page, "Choose file")
+        card.pack(fill="x")
+        self.pages_var = tk.StringVar()
+        self.file_row(card, self.pages_var, lambda: self.pick_pdf(self.pages_var))
+        c2 = make_card(page, "Pages to change")
+        c2.pack(fill="x", pady=(12, 0))
+        wrapped_label(c2, text="Page range, e.g. 2, 4-6. Rotation is clockwise.").pack(fill="x", padx=ui_px(16))
+        self.pages_range = ttk.Entry(c2)
+        self.pages_range.insert(0, "1-")
+        self.pages_range.pack(fill="x", padx=16, pady=(4, 10))
+        self.rotation = tk.StringVar(value="90° clockwise")
+        r = tk.Frame(c2, bg=C["card"])
+        r.pack(anchor="w", padx=12, pady=(0, 14))
+        tk.Label(r, text="Rotation", bg=C["card"], fg=C["text"]).pack(side="left", padx=(4, 10))
+        ttk.Combobox(r, textvariable=self.rotation, values=list(ROTATIONS), state="readonly", width=16).pack(
+            side="left")
+        btns = tk.Frame(page, bg=C["bg"])
+        btns.pack(anchor="e", pady=14)
+        ttk.Button(btns, text="Delete pages", command=lambda: self.pages_run(True)).pack(side="left", padx=8)
+        ttk.Button(btns, text="Rotate pages", style="Accent.TButton",
+                   command=lambda: self.pages_run(False)).pack(side="left")
+
+    def pages_run(self, delete):
+        src = self.pages_var.get()
+        if not src:
+            self.notice("Choose a PDF file first.")
+            return
+        text, degrees = self.pages_range.get(), ROTATIONS[self.rotation.get()]
+        out = self.ask_save(src, "deleted" if delete else "rotated")
+        if not out:
+            return
+        self.ensure_passwords([src], lambda pws: self.run_task(
+            "Editing pages", lambda post: edit_pages_job(src, pws.get(src), text, degrees, delete, out),
+            lambda msg: self.set_status(msg), fail("Page edit failed")))
+
+    def build_compress(self):
+        page = self.page_frame("compress")
+        card = make_card(page, "Choose file")
+        card.pack(fill="x")
+        self.compress_var = tk.StringVar()
+        self.file_row(card, self.compress_var, lambda: self.pick_pdf(self.compress_var))
+        c2 = make_card(page, "Options")
+        c2.pack(fill="x", pady=(12, 0))
+        self.downsample = tk.BooleanVar(value=False)
+        ttk.Checkbutton(c2, text="Downsample very large images to 150 DPI (lossy, optional)",
+                        variable=self.downsample).pack(anchor="w", padx=16, pady=(6, 6))
+        wrapped_label(c2, text="Text, vector graphics, fonts and page sizes are always kept. "
+                               "Without this option only redundant objects are removed.").pack(
+            fill="x", padx=ui_px(16), pady=(0, ui_px(14)))
+        ttk.Button(page, text="Compress PDF", style="Accent.TButton", command=self.compress_run).pack(
+            anchor="e", pady=14)
+
+    def compress_run(self):
+        src = self.compress_var.get()
+        if not src:
+            self.notice("Choose a PDF file first.")
+            return
+        out = self.ask_save(src, "compressed")
+        if not out:
+            return
+        downsample = self.downsample.get()
+        self.ensure_passwords([src], lambda pws: self.run_task(
+            "Compressing PDF", lambda post: compress_job(src, pws.get(src), out, downsample),
+            lambda msg: self.set_status(msg), fail("Compression failed")))
 
     # ============================================================
     #  4. Watermark
@@ -2122,35 +2534,28 @@ class App:
             self.wm_doc = None
         self.wm_kit.close()
 
-    def wm_load_pdf(self, path):
+    def wm_load_pdf(self, path, then=None):
         self.wm_cleanup()
         self.wm_loaded_path = None
         self.wm_page_no = 0
         self.wm_kit = FontKit()
         self.wm_update_navigation()
         self.wm_placeholder("Loading PDF...")
-        doc = None
-        try:
-            # Keep a snapshot matching the preview without locking the source file.
-            with open(path, "rb") as source:
-                doc = fitz.open(stream=source.read(), filetype="pdf")
-            if not self.ask_password(doc, path):
-                self.wm_placeholder("Incorrect password or canceled. Choose the file again.")
-                return False
-            if not doc.page_count:
-                raise ValueError("The PDF has no pages to preview.")
-            self.wm_doc, doc = doc, None
+
+        def loaded(doc):
+            self.wm_doc = doc
             self.wm_loaded_path = path
             self.wm_update_navigation()
             self.wm_schedule_preview(0)
-            return True
-        except Exception as ex:
-            self.wm_placeholder(f"Cannot open PDF: {ex}")
+            if then:
+                then()
+
+        def failed(ex):
+            self.wm_placeholder(str(ex))
             messagebox.showerror("Cannot open PDF", str(ex))
-            return False
-        finally:
-            if doc is not None:
-                doc.close()
+
+        self.ensure_passwords([path], lambda pws: self.run_task(
+            "Loading PDF", lambda post: open_document(path, pws.get(path)), loaded, failed))
 
     def wm_update_navigation(self):
         n = self.wm_doc.page_count if self.wm_doc is not None else 0
@@ -2251,30 +2656,34 @@ class App:
             messagebox.showinfo("Notice", "Choose a PDF file first.")
             return
         if self.wm_doc is None or self.wm_loaded_path != f:
-            if not self.wm_load_pdf(f):
-                return
+            self.wm_load_pdf(f, then=self.wm_run)
+            return
         try:
             options = self.wm_options(require_text=True)
         except ValueError as ex:
             messagebox.showinfo("Notice", str(ex))
             return
         base = os.path.splitext(os.path.basename(f))[0]
-        out = filedialog.asksaveasfilename(defaultextension=".pdf", filetypes=[("PDF files", "*.pdf")], initialfile=f"{base}_watermark.pdf")
+        out = filedialog.asksaveasfilename(defaultextension=".pdf", filetypes=PDF_TYPES,
+                                           initialdir=os.path.dirname(f), initialfile=f"{base}_watermark.pdf")
         if not out:
             return
-        try:
-            self.busy()
-            # Keep the source read-only; save and preview share fonts, parameters, and drawing.
-            with fitz.open(stream=self.wm_doc.tobytes(encryption=fitz.PDF_ENCRYPT_NONE), filetype="pdf") as doc:
-                for pg in doc:
-                    add_watermark(pg, self.wm_kit, **options)
-                doc.save(out, garbage=3, deflate=True)
-            self.set_status(f"Watermarked PDF saved: {out}")
-            messagebox.showinfo("Success", f"Watermarked PDF saved:\n{out}")
-        except Exception as ex:
-            messagebox.showerror("Failed", str(ex))
-        finally:
-            self.busy(False)
+        # Snapshot the loaded pages so the worker never touches the preview document.
+        data = self.wm_doc.tobytes(encryption=fitz.PDF_ENCRYPT_NONE)
+
+        def work(post):
+            kit = FontKit()
+            try:
+                with fitz.open(stream=data, filetype="pdf") as doc:
+                    for pg in doc:
+                        add_watermark(pg, kit, **options)
+                    doc.save(out, garbage=3, deflate=True)
+            finally:
+                kit.close()
+
+        self.run_task("Applying watermark", work,
+                      lambda _: self.set_status(f"Watermarked PDF saved: {out}"),
+                      fail("Failed"))
 
     # ============================================================
     #  5. Export pages as images
@@ -2306,30 +2715,31 @@ class App:
         if not f:
             messagebox.showinfo("Notice", "Choose a PDF file first.")
             return
-        folder = filedialog.askdirectory(title="Choose output folder")
+        folder = filedialog.askdirectory(title="Choose output folder", initialdir=os.path.dirname(f))
         if not folder:
             return
-        try:
-            doc = fitz.open(f)
-            if not self.ask_password(doc, f):
-                raise ValueError("Cannot open encrypted PDF.")
-            base = os.path.splitext(os.path.basename(f))[0]
-            z = int(self.img_dpi.get()) / 72.0
-            ext = "png" if self.img_fmt.get() == "PNG" else "jpg"
-            self.img_prog.config(maximum=doc.page_count, value=0)
-            self.busy()
-            for i, pg in enumerate(doc):
-                pg.get_pixmap(matrix=fitz.Matrix(z, z), alpha=False).save(os.path.join(folder, f"{base}_page{i + 1}.{ext}"))
-                self.img_prog.config(value=i + 1)
-                self.set_status(f"Exporting page {i + 1}/{doc.page_count}")
-            n = doc.page_count
-            doc.close()
-            self.busy(False)
-            self.set_status(f"Exported {n} pages as images.")
-            messagebox.showinfo("Success", f"Exported {n} pages as {n} images (one per page):\n{folder}")
-        except Exception as ex:
-            self.busy(False)
-            messagebox.showerror("Image export failed", str(ex))
+        base = os.path.splitext(os.path.basename(f))[0]
+        zoom = int(self.img_dpi.get()) / 72.0
+        ext = "png" if self.img_fmt.get() == "PNG" else "jpg"
+
+        def go(pws):
+            pw = pws.get(f)
+
+            def work(post):
+                with open_document(f, pw) as doc:
+                    total = doc.page_count
+                    post(lambda: self.img_prog.config(maximum=total, value=0))
+                    for i, pg in enumerate(doc):
+                        pg.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False).save(
+                            os.path.join(folder, f"{base}_page{i + 1}.{ext}"))
+                        post(lambda v=i + 1: self.img_prog.config(value=v))
+                return total
+
+            self.run_task("Exporting images", work,
+                          lambda n: self.set_status(f"Exported {n} pages as images to {folder}"),
+                          fail("Image export failed"))
+
+        self.ensure_passwords([f], go)
 
     # ============================================================
     #  6. Security
@@ -2356,49 +2766,52 @@ class App:
         if not f or not pw:
             messagebox.showinfo("Notice", "Choose a PDF file and enter a password.")
             return
-        base = os.path.splitext(os.path.basename(f))[0]
-        out = filedialog.asksaveasfilename(defaultextension=".pdf", filetypes=[("PDF files", "*.pdf")], initialfile=f"{base}_locked.pdf")
+        out = self.ask_save(f, "locked")
         if not out:
             return
-        try:
-            doc = fitz.open(f)
-            if not self.ask_password(doc, f):
-                raise ValueError("Cannot open this PDF.")
-            doc.save(out, encryption=fitz.PDF_ENCRYPT_AES_256, user_pw=pw, owner_pw=pw, garbage=3, deflate=True)
-            doc.close()
-            self.set_status(f"Encrypted PDF saved: {out}")
-            messagebox.showinfo("Success", f"Encrypted PDF saved:\n{out}")
-        except Exception as ex:
-            messagebox.showerror("Failed", str(ex))
+
+        def go(pws):
+            self.run_task("Encrypting PDF", lambda post: protect_job(f, pws.get(f), out, pw),
+                          lambda msg: self.set_status(msg), fail("Failed"))
+
+        self.ensure_passwords([f], go)
 
     def sec_unlock(self):
-        f, pw = self.sec_var.get(), self.pwd.get()
+        f, entered = self.sec_var.get(), self.pwd.get()
         if not f:
             messagebox.showinfo("Notice", "Choose a PDF file first.")
             return
-        base = os.path.splitext(os.path.basename(f))[0]
-        out = filedialog.asksaveasfilename(defaultextension=".pdf", filetypes=[("PDF files", "*.pdf")], initialfile=f"{base}_unlocked.pdf")
+        out = self.ask_save(f, "unlocked")
         if not out:
             return
+
+        def go(pws):
+            src_pw = entered or pws.get(f)
+            self.run_task("Removing password", lambda post: unlock_job(f, src_pw, out),
+                          lambda msg: self.set_status(msg), fail("Failed"))
+
+        if entered:
+            go({})
+        else:
+            self.ensure_passwords([f], go)
+
+
+def enable_dpi_awareness():
+    """Render crisply on high-DPI displays; must run before the Tk root is created."""
+    if platform.system() != "Windows":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # Per-monitor-unaware, system DPI.
+    except Exception:
         try:
-            doc = fitz.open(f)
-            if doc.needs_pass and not doc.authenticate(pw):
-                raise ValueError("Incorrect password.")
-            doc.save(out, encryption=fitz.PDF_ENCRYPT_NONE, garbage=3, deflate=True)
-            doc.close()
-            self.set_status(f"Unlocked PDF saved: {out}")
-            messagebox.showinfo("Success", f"Unlocked PDF saved:\n{out}")
-        except Exception as ex:
-            messagebox.showerror("Failed", str(ex))
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
 
 
 def main():
-    if platform.system() == "Windows":
-        try:
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)  # Enable high-DPI rendering on Windows.
-        except Exception:
-            pass
-    root = tk.Tk()
+    enable_dpi_awareness()
+    root = TkinterDnD.Tk() if HAS_DND else tk.Tk()
     App(root)
     root.mainloop()
 
