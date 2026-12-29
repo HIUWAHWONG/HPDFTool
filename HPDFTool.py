@@ -1045,14 +1045,6 @@ def unlock_job(path, source_password, out):
     return f"Saved an unlocked copy: {out}"
 
 
-def export_text_job(path, password, out):
-    with open_document(path, password) as doc:
-        parts = [f"--- Page {i + 1} ---\n{page.get_text()}" for i, page in enumerate(doc)]
-    with open(out, "w", encoding="utf-8") as handle:
-        handle.write("\n\n".join(parts))
-    return f"Exported text from {len(parts)} pages: {out}"
-
-
 class App:
     PAD = 24
     TITLES = {"edit": "Text editor", "merge": "Merge PDFs", "split": "Split PDF",
