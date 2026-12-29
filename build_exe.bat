@@ -106,6 +106,18 @@ echo   %C_GRAY%[INFO]%C_RESET% Packaging %SRC_NAME%.exe (typically 30-90 seconds
     --distpath "%HERE%dist" --workpath "%HERE%build" --specpath "%HERE%build" ^
     --hidden-import fitz --hidden-import pymupdf ^
     --hidden-import PIL._imagingtk --hidden-import PIL._tkinter_finder ^
+    --exclude-module unittest ^
+    --exclude-module pydoc ^
+    --exclude-module doctest ^
+    --exclude-module tkinter.test ^
+    --exclude-module lib2to3 ^
+    --exclude-module pdb ^
+    --exclude-module xmlrpc ^
+    --exclude-module ftplib ^
+    --exclude-module imaplib ^
+    --exclude-module smtplib ^
+    --exclude-module email ^
+    --exclude-module http ^
     %EXTRA% %ICON% %ADD_DATA% ^
     "%SRC%"
 if errorlevel 1 goto :err
