@@ -1,0 +1,72 @@
+name: Release Windows executable
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version, for example v1.1.0"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pymupdf pillow pyinstaller tkinterdnd2
+
+      - name: Build single-file windowed executable
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile --windowed `
+            --name HPDFTool `
+            --distpath dist --workpath build --specpath build `
+            --hidden-import fitz --hidden-import pymupdf `
+            --hidden-import PIL._imagingtk --hidden-import PIL._tkinter_finder `
+            --hidden-import tkinterdnd2 --collect-all tkinterdnd2 `
+            --icon app.ico --add-data "app.ico;." `
+            HPDFTool.py
+
+      - name: Package zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/HPDFTool.exe -DestinationPath "HPDFTool-Pro-$env:VERSION-win64.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HPDFTool-Pro-win64
+          path: HPDFTool-Pro-*-win64.zip
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: HPDFTool-Pro-win64
+          path: artifacts
+
+      - name: Create release with the built executable
+        run: |
+          gh release create "$VERSION" artifacts/HPDFTool-Pro-*-win64.zip \
+            --target "$GITHUB_SHA" \
+            --title "HPDFTool Pro $VERSION" \
+            --notes-file "docs/release-notes/$VERSION.md"
