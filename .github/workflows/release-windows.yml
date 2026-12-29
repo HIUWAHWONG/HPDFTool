@@ -7,6 +7,11 @@ on:
         description: "Release version, for example v1.1.0"
         required: true
         type: string
+      publish:
+        description: "Create a GitHub release (false = build and upload the zip artifact only)"
+        required: true
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -38,6 +43,18 @@ jobs:
             --hidden-import PIL._imagingtk --hidden-import PIL._tkinter_finder `
             --hidden-import tkinterdnd2 --collect-all tkinterdnd2 `
             --icon app.ico --add-data "app.ico;." `
+            --exclude-module unittest `
+            --exclude-module pydoc `
+            --exclude-module doctest `
+            --exclude-module tkinter.test `
+            --exclude-module lib2to3 `
+            --exclude-module pdb `
+            --exclude-module xmlrpc `
+            --exclude-module ftplib `
+            --exclude-module imaplib `
+            --exclude-module smtplib `
+            --exclude-module email `
+            --exclude-module http `
             HPDFTool.py
 
       - name: Package zip
@@ -52,6 +69,7 @@ jobs:
 
   release:
     needs: build
+    if: inputs.publish
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ inputs.version }}
